@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { generateGeminiTts } from '@/lib/google-tts';
+import { generateProjectTitle } from '@/lib/text-reviewer';
 
 export const runtime = 'nodejs';
 
@@ -27,18 +28,22 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const result = await generateGeminiTts({
-      text,
-      language,
-      voice,
-      style: typeof style === 'string' ? style : undefined,
-    });
+    const [result, projectTitle] = await Promise.all([
+      generateGeminiTts({
+        text,
+        language,
+        voice,
+        style: typeof style === 'string' ? style : undefined,
+      }),
+      generateProjectTitle(text, language),
+    ]);
 
     return NextResponse.json({
       audioBase64: result.wavBuffer.toString('base64'),
       mimeType: result.mimeType,
       durationSeconds: result.durationSeconds,
       sizeBytes: result.wavBuffer.length,
+      projectTitle,
     });
   } catch (error) {
     const message =

@@ -9,11 +9,13 @@ export async function POST(req: NextRequest) {
     const contentType = req.headers.get('content-type') || '';
     let wavBuffer: Buffer;
     let srt = '';
+    let title = '';
 
     if (contentType.includes('multipart/form-data')) {
       const formData = await req.formData();
       const audioFile = formData.get('audio');
       const srtField = formData.get('srt');
+      const titleField = formData.get('title');
 
       if (!(audioFile instanceof Blob)) {
         return NextResponse.json(
@@ -36,6 +38,9 @@ export async function POST(req: NextRequest) {
 
       wavBuffer = Buffer.from(await audioFile.arrayBuffer());
       srt = srtField;
+      if (typeof titleField === 'string') {
+        title = titleField;
+      }
     } else {
       const body = await req.json().catch(() => null);
       if (
@@ -51,16 +56,19 @@ export async function POST(req: NextRequest) {
       }
       wavBuffer = Buffer.from(body.audioBase64, 'base64');
       srt = body.srt;
+      if (typeof body.title === 'string') {
+        title = body.title;
+      }
     }
 
-    const zipBytes = await createProjectZip(wavBuffer, srt);
+    const { zipBytes, filename } = await createProjectZip(wavBuffer, srt, title);
     const zipBlob = new Blob([new Uint8Array(zipBytes)], { type: 'application/zip' });
 
     return new NextResponse(zipBlob, {
       status: 200,
       headers: {
         'Content-Type': 'application/zip',
-        'Content-Disposition': 'attachment; filename="Meu_Projeto.zip"',
+        'Content-Disposition': `attachment; filename="${filename}"`,
         'Cache-Control': 'no-store',
       },
     });
@@ -68,7 +76,7 @@ export async function POST(req: NextRequest) {
     const message =
       error instanceof Error
         ? error.message
-        : 'Erro inesperado ao gerar o arquivo Meu_Projeto.zip.';
+        : 'Erro inesperado ao gerar o arquivo ZIP.';
     return NextResponse.json({ error: message }, { status: 400 });
   }
 }

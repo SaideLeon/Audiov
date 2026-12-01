@@ -115,6 +115,7 @@ export default function AudioStudio() {
   const [srtWordContent, setSrtWordContent] = useState<string>('');
   const [srtSegmentContent, setSrtSegmentContent] = useState<string>('');
   const [srtMode, setSrtMode] = useState<'word' | 'segment'>('word');
+  const [projectTitle, setProjectTitle] = useState<string>('Meu_Projeto');
   const [isExportingZip, setIsExportingZip] = useState(false);
 
   const [dictationStatus, setDictationStatus] = useState<
@@ -386,6 +387,9 @@ export default function AudioStudio() {
       setAudioBlob(wavBlob);
       setAudioDuration(Number(audioData.durationSeconds || 0));
       setAudioSizeBytes(Number(audioData.sizeBytes || wavBlob.size));
+      if (typeof audioData.projectTitle === 'string' && audioData.projectTitle.trim()) {
+        setProjectTitle(audioData.projectTitle.trim());
+      }
       setStep('audio_ready');
 
       await runTranscription(wavBlob, language);
@@ -433,6 +437,7 @@ export default function AudioStudio() {
       const formData = new FormData();
       formData.append('audio', audioBlob, 'audio.wav');
       formData.append('srt', srtContent);
+      formData.append('title', projectTitle);
 
       const exportRes = await fetch('/api/export', {
         method: 'POST',
@@ -441,14 +446,18 @@ export default function AudioStudio() {
 
       if (!exportRes.ok) {
         const errData = await exportRes.json().catch(() => null);
-        throw new Error(errData?.error || 'Falha ao empacotar Meu_Projeto.zip.');
+        throw new Error(errData?.error || 'Falha ao empacotar arquivo ZIP.');
       }
 
+      const disposition = exportRes.headers.get('Content-Disposition') || '';
+      const match = disposition.match(/filename="([^"]+)"/);
+      const zipFilename = match?.[1] || `${projectTitle || 'Meu_Projeto'}.zip`;
+
       const zipBlob = await exportRes.blob();
-      triggerBlobDownload(zipBlob, 'Meu_Projeto.zip');
+      triggerBlobDownload(zipBlob, zipFilename);
     } catch (err) {
       const msg =
-        err instanceof Error ? err.message : 'Erro ao descarregar Meu_Projeto.zip.';
+        err instanceof Error ? err.message : 'Erro ao descarregar arquivo ZIP.';
       setErrorMessage(msg);
       setStep('error');
     } finally {
@@ -1046,6 +1055,15 @@ export default function AudioStudio() {
             </div>
 
             <div className="pt-3 border-t border-slate-200 space-y-2">
+              {canExport && (
+                <p
+                  title={`${projectTitle}.zip`}
+                  className="hidden md:block text-[11px] font-mono text-slate-600 truncate px-1"
+                >
+                  {projectTitle}.zip
+                </p>
+              )}
+
               <button
                 type="button"
                 onClick={handleDownloadZip}
@@ -1175,11 +1193,30 @@ export default function AudioStudio() {
                     ))}
                   </ol>
 
-                  <p className="pt-3 border-t border-slate-100 text-xs text-slate-500">
-                    O arquivo <span className="font-mono text-slate-700">Meu_Projeto.zip</span>{' '}
-                    inclui exclusivamente <span className="font-mono">audio.wav</span> e{' '}
-                    <span className="font-mono">legendas.srt</span>.
-                  </p>
+                  <div className="pt-3 border-t border-slate-100 space-y-2">
+                    <label
+                      htmlFor="zip-project-title"
+                      className="block text-xs font-medium text-slate-700"
+                    >
+                      Título contextual do pacote ZIP
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        id="zip-project-title"
+                        type="text"
+                        value={projectTitle}
+                        onChange={(e) => setProjectTitle(e.target.value)}
+                        maxLength={60}
+                        className="flex-1 h-9 px-2.5 text-xs font-mono text-slate-900 bg-slate-50 border border-slate-200 rounded-md focus:outline-none focus:bg-white focus:border-indigo-500"
+                      />
+                      <span className="text-xs font-mono text-slate-500 shrink-0">.zip</span>
+                    </div>
+                    <p className="text-xs text-slate-500">
+                      O arquivo contém exclusivamente{' '}
+                      <span className="font-mono">audio.wav</span> e{' '}
+                      <span className="font-mono">legendas.srt</span>.
+                    </p>
+                  </div>
                 </div>
               ) : step === 'transcribing' || step === 'creating_subtitles' ? (
                 <div className="flex-1 flex flex-col items-center justify-center text-center gap-2">

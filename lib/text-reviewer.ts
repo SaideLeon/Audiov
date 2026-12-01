@@ -63,3 +63,68 @@ export async function reviewDictatedText(
 
   return reviewed.slice(0, MAX_TEXT_LENGTH);
 }
+
+export function sanitizeProjectTitle(rawTitle: string): string {
+  const normalized = rawTitle
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9\s_-]/g, ' ')
+    .trim()
+    .replace(/[\s]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '')
+    .slice(0, 60);
+
+  return normalized || 'Meu_Projeto';
+}
+
+function buildFallbackTitle(text: string): string {
+  const words = text
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length > 2)
+    .slice(0, 4);
+  return sanitizeProjectTitle(words.join('_'));
+}
+
+export async function generateProjectTitle(
+  text: string,
+  languageCode: string
+): Promise<string> {
+  const cleaned = text.trim();
+  if (!cleaned) {
+    return 'Meu_Projeto';
+  }
+
+  const langInfo = SUPPORTED_LANGUAGES.find((l) => l.code === languageCode);
+  const langLabel = langInfo ? langInfo.promptName : 'Portuguese';
+
+  try {
+    const ai = getReviewerClient();
+    const response = await ai.models.generateContent({
+      model: REVIEWER_MODEL,
+      contents: cleaned.slice(0, 1500),
+      config: {
+        systemInstruction: [
+          `Analyze the context and central subject of this ${langLabel} narration script and generate a concise, descriptive file title in ${langLabel}.`,
+          'Rules:',
+          '1. Use 2 to 5 words maximum.',
+          '2. Return ONLY the title words, with no quotes, no file extension, no punctuation, and no explanations.',
+          '3. Capture the core theme of the text cleanly.',
+        ].join(' '),
+        thinkingConfig: {
+          thinkingLevel: ThinkingLevel.MINIMAL,
+        },
+      },
+    });
+
+    const candidate = (response.text ?? '').trim();
+    if (!candidate) {
+      return buildFallbackTitle(cleaned);
+    }
+    return sanitizeProjectTitle(candidate);
+  } catch {
+    return buildFallbackTitle(cleaned);
+  }
+}
+
