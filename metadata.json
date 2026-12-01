@@ -1,0 +1,6 @@
+{
+  "name": "AI Audio Studio",
+  "description": "Transforme textos em narrações de estúdio com Google Gemini TTS e gere legendas sincronizadas (SRT) automaticamente com Groq Whisper.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

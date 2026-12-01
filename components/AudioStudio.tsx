@@ -1,0 +1,1281 @@
+'use client';
+
+import React, { useEffect, useRef, useState } from 'react';
+import { motion } from 'motion/react';
+import {
+  AlertCircle,
+  AlignLeft,
+  AudioWaveform,
+  Captions,
+  Check,
+  CheckCheck,
+  CheckCircle2,
+  Clock,
+  Download,
+  FileArchive,
+  FilePenLine,
+  FileText,
+  ListChecks,
+  Loader2,
+  Mic,
+  RefreshCw,
+  Sliders,
+  Square,
+  Volume2,
+  X,
+} from 'lucide-react';
+import AudioPlayer from './AudioPlayer';
+import {
+  GEMINI_TTS_VOICES,
+  MAX_TEXT_LENGTH,
+  NARRATION_STYLES,
+  SUPPORTED_LANGUAGES,
+  type TranscriptionResult,
+} from '@/lib/tts-options';
+
+type PipelineStep =
+  | 'idle'
+  | 'generating_audio'
+  | 'audio_ready'
+  | 'transcribing'
+  | 'creating_subtitles'
+  | 'ready'
+  | 'error';
+
+type LeftPanelTab = 'text' | 'mic' | 'voice';
+type RightPanelTab = 'words' | 'text' | 'srt' | 'progress';
+type MobilePanelView = 'input' | 'output';
+
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const byteCharacters = atob(base64);
+  const byteArrays: Uint8Array<ArrayBuffer>[] = [];
+  const sliceSize = 8192;
+
+  for (let offset = 0; offset < byteCharacters.length; offset += sliceSize) {
+    const slice = byteCharacters.slice(offset, offset + sliceSize);
+    const byteNumbers = new Array<number>(slice.length);
+    for (let i = 0; i < slice.length; i++) {
+      byteNumbers[i] = slice.charCodeAt(i);
+    }
+    byteArrays.push(new Uint8Array(byteNumbers));
+  }
+
+  return new Blob(byteArrays, { type: mimeType });
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function formatSegmentTime(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = (seconds % 60).toFixed(1).padStart(4, '0');
+  return `${String(mins).padStart(2, '0')}:${secs}`;
+}
+
+function formatWordTime(seconds: number): string {
+  const safe = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const totalMs = Math.round(safe * 1000);
+  const hours = Math.floor(totalMs / 3600000);
+  const minutes = Math.floor((totalMs % 3600000) / 60000);
+  const secs = Math.floor((totalMs % 60000) / 1000);
+  const ms = totalMs % 1000;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
+}
+
+export default function AudioStudio() {
+  const [text, setText] = useState(
+    'A inteligência artificial está transformando a forma como criamos narrações, acelerando a produção de conteúdos com clareza e precisão.'
+  );
+  const [language, setLanguage] = useState('pt');
+  const [voice, setVoice] = useState('Kore');
+  const [stylePreset, setStylePreset] = useState('natural');
+  const [customStyle, setCustomStyle] = useState('');
+
+  const [leftTab, setLeftTab] = useState<LeftPanelTab>('text');
+  const [rightTab, setRightTab] = useState<RightPanelTab>('words');
+  const [mobilePanel, setMobilePanel] = useState<MobilePanelView>('input');
+
+  const [step, setStep] = useState<PipelineStep>('idle');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [audioDuration, setAudioDuration] = useState<number>(0);
+  const [audioSizeBytes, setAudioSizeBytes] = useState<number | null>(null);
+
+  const [transcription, setTranscription] = useState<TranscriptionResult | null>(null);
+  const [srtWordContent, setSrtWordContent] = useState<string>('');
+  const [srtSegmentContent, setSrtSegmentContent] = useState<string>('');
+  const [srtMode, setSrtMode] = useState<'word' | 'segment'>('word');
+  const [isExportingZip, setIsExportingZip] = useState(false);
+
+  const [dictationStatus, setDictationStatus] = useState<
+    'idle' | 'recording' | 'reviewing' | 'reviewed'
+  >('idle');
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [rawDictationText, setRawDictationText] = useState<string | null>(null);
+
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const srtContent = srtMode === 'word' ? srtWordContent : srtSegmentContent;
+
+  useEffect(() => {
+    return () => {
+      if (audioUrl) {
+        URL.revokeObjectURL(audioUrl);
+      }
+    };
+  }, [audioUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (recordingTimerRef.current) {
+        clearInterval(recordingTimerRef.current);
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      }
+    };
+  }, []);
+
+  const isDictatingOrReviewing =
+    dictationStatus === 'recording' || dictationStatus === 'reviewing';
+
+  const isProcessing =
+    step === 'generating_audio' ||
+    step === 'audio_ready' ||
+    step === 'transcribing' ||
+    step === 'creating_subtitles';
+
+  const stopRecordingTimer = () => {
+    if (recordingTimerRef.current) {
+      clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+  };
+
+  const stopMicrophoneStream = () => {
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+  };
+
+  const processDictationAudio = async (recordedBlob: Blob, targetLanguage: string) => {
+    setDictationStatus('reviewing');
+    setErrorMessage(null);
+
+    try {
+      const formData = new FormData();
+      formData.append('audio', recordedBlob, 'dictation.webm');
+      formData.append('language', targetLanguage);
+
+      const res = await fetch('/api/dictate-review', {
+        method: 'POST',
+        body: formData,
+      });
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok || typeof data?.reviewedText !== 'string') {
+        throw new Error(
+          data?.error || 'Não foi possível transcrever e revisar o texto narrado.'
+        );
+      }
+
+      setText(data.reviewedText);
+      setRawDictationText(typeof data.rawText === 'string' ? data.rawText : null);
+      setDictationStatus('reviewed');
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Erro ao processar e revisar a gravação do microfone.';
+      setErrorMessage(msg);
+      setDictationStatus('idle');
+    }
+  };
+
+  const handleToggleMicrophone = async () => {
+    if (isProcessing || dictationStatus === 'reviewing') return;
+
+    if (dictationStatus === 'recording') {
+      stopRecordingTimer();
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
+        recorder.stop();
+      } else {
+        stopMicrophoneStream();
+        setDictationStatus('idle');
+      }
+      return;
+    }
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setErrorMessage('Seu navegador não suporta captura de áudio pelo microfone.');
+      return;
+    }
+
+    setErrorMessage(null);
+    setRawDictationText(null);
+    setRecordingSeconds(0);
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+      ];
+      const mimeType =
+        preferredTypes.find((type) => MediaRecorder.isTypeSupported(type)) || '';
+
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      recordedChunksRef.current = [];
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          recordedChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        stopRecordingTimer();
+        stopMicrophoneStream();
+        const finalMime = recorder.mimeType || mimeType || 'audio/webm';
+        const recordedBlob = new Blob(recordedChunksRef.current, { type: finalMime });
+        recordedChunksRef.current = [];
+
+        if (recordedBlob.size === 0) {
+          setErrorMessage('Nenhum áudio foi capturado pelo microfone.');
+          setDictationStatus('idle');
+          return;
+        }
+
+        void processDictationAudio(recordedBlob, language);
+      };
+
+      recorder.start(250);
+      setDictationStatus('recording');
+      recordingTimerRef.current = setInterval(() => {
+        setRecordingSeconds((prev) => prev + 1);
+      }, 1000);
+    } catch {
+      stopMicrophoneStream();
+      setDictationStatus('idle');
+      setErrorMessage(
+        'Permissão de microfone negada ou dispositivo indisponível. Verifique as permissões do navegador.'
+      );
+    }
+  };
+
+  const runTranscription = async (wavBlob: Blob, targetLanguage: string) => {
+    setStep('transcribing');
+    setErrorMessage(null);
+
+    const formData = new FormData();
+    formData.append('audio', wavBlob, 'audio.wav');
+    formData.append('language', targetLanguage);
+
+    const transcribeRes = await fetch('/api/transcribe', {
+      method: 'POST',
+      body: formData,
+    });
+
+    const transcribeData = await transcribeRes.json().catch(() => null);
+    if (!transcribeRes.ok) {
+      throw new Error(
+        transcribeData?.error || 'Falha ao transcrever o áudio com a API da Groq.'
+      );
+    }
+
+    setStep('creating_subtitles');
+
+    const result: TranscriptionResult = {
+      text: transcribeData.text || '',
+      language: transcribeData.language || targetLanguage,
+      duration: Number(transcribeData.duration || 0),
+      segments: Array.isArray(transcribeData.segments) ? transcribeData.segments : [],
+      words: Array.isArray(transcribeData.words) ? transcribeData.words : [],
+    };
+
+    const generatedWordSrt: string =
+      typeof transcribeData.srt === 'string' ? transcribeData.srt : '';
+    const generatedSegmentSrt: string =
+      typeof transcribeData.srtSegments === 'string'
+        ? transcribeData.srtSegments
+        : generatedWordSrt;
+
+    setTranscription(result);
+    setSrtWordContent(generatedWordSrt);
+    setSrtSegmentContent(generatedSegmentSrt);
+    setStep('ready');
+  };
+
+  const handleGenerateAudioAndSubtitles = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isDictatingOrReviewing) {
+      setErrorMessage(
+        'Aguarde a conclusão da gravação e da revisão pelo modelo revisor antes de gerar o áudio.'
+      );
+      return;
+    }
+    const trimmed = text.trim();
+    if (!trimmed) {
+      setErrorMessage('Insira ou narre um texto antes de gerar o áudio.');
+      setStep('error');
+      return;
+    }
+
+    setErrorMessage(null);
+    setTranscription(null);
+    setSrtWordContent('');
+    setSrtSegmentContent('');
+    setStep('generating_audio');
+    setMobilePanel('output');
+
+    try {
+      const effectiveStyle =
+        stylePreset === 'custom' ? customStyle.trim() || 'natural' : stylePreset;
+
+      const audioRes = await fetch('/api/generate-audio', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: trimmed,
+          language,
+          voice,
+          style: effectiveStyle,
+        }),
+      });
+
+      const audioData = await audioRes.json().catch(() => null);
+      if (!audioRes.ok || !audioData?.audioBase64) {
+        throw new Error(
+          audioData?.error || 'Falha ao gerar o áudio com Google Gemini TTS.'
+        );
+      }
+
+      const wavBlob = base64ToBlob(audioData.audioBase64, 'audio/wav');
+      const nextUrl = URL.createObjectURL(wavBlob);
+
+      setAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return nextUrl;
+      });
+      setAudioBlob(wavBlob);
+      setAudioDuration(Number(audioData.durationSeconds || 0));
+      setAudioSizeBytes(Number(audioData.sizeBytes || wavBlob.size));
+      setStep('audio_ready');
+
+      await runTranscription(wavBlob, language);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Ocorreu um erro durante o processamento.';
+      setErrorMessage(msg);
+      setStep('error');
+    }
+  };
+
+  const handleRetryTranscription = async () => {
+    if (!audioBlob || isProcessing) return;
+    try {
+      await runTranscription(audioBlob, language);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível refazer a transcrição com a Groq.';
+      setErrorMessage(msg);
+      setStep('error');
+    }
+  };
+
+  const handleDownloadAudio = () => {
+    if (!audioBlob) return;
+    triggerBlobDownload(audioBlob, 'audio.wav');
+  };
+
+  const handleDownloadSrt = () => {
+    if (!srtContent) return;
+    const srtBlob = new Blob([srtContent], { type: 'text/plain;charset=utf-8' });
+    triggerBlobDownload(srtBlob, 'legendas.srt');
+  };
+
+  const handleDownloadZip = async () => {
+    if (!audioBlob || !srtContent || isExportingZip) return;
+    setIsExportingZip(true);
+    setErrorMessage(null);
+
+    try {
+      const formData = new FormData();
+      formData.append('audio', audioBlob, 'audio.wav');
+      formData.append('srt', srtContent);
+
+      const exportRes = await fetch('/api/export', {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!exportRes.ok) {
+        const errData = await exportRes.json().catch(() => null);
+        throw new Error(errData?.error || 'Falha ao empacotar Meu_Projeto.zip.');
+      }
+
+      const zipBlob = await exportRes.blob();
+      triggerBlobDownload(zipBlob, 'Meu_Projeto.zip');
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Erro ao descarregar Meu_Projeto.zip.';
+      setErrorMessage(msg);
+      setStep('error');
+    } finally {
+      setIsExportingZip(false);
+    }
+  };
+
+  const statusIndicator = (() => {
+    switch (step) {
+      case 'generating_audio':
+        return {
+          label: 'Gerando áudio...',
+          tone: 'text-indigo-700',
+          icon: <Loader2 className="w-4 h-4 animate-spin text-indigo-600" aria-hidden="true" />,
+        };
+      case 'audio_ready':
+        return {
+          label: 'Áudio gerado com sucesso.',
+          tone: 'text-emerald-700',
+          icon: <CheckCircle2 className="w-4 h-4 text-emerald-600" aria-hidden="true" />,
+        };
+      case 'transcribing':
+        return {
+          label: 'Transcrevendo com Groq...',
+          tone: 'text-indigo-700',
+          icon: <Loader2 className="w-4 h-4 animate-spin text-indigo-600" aria-hidden="true" />,
+        };
+      case 'creating_subtitles':
+        return {
+          label: 'Criando legendas...',
+          tone: 'text-indigo-700',
+          icon: <Loader2 className="w-4 h-4 animate-spin text-indigo-600" aria-hidden="true" />,
+        };
+      case 'ready':
+        return {
+          label: 'Projeto pronto para download.',
+          tone: 'text-emerald-700',
+          icon: <CheckCircle2 className="w-4 h-4 text-emerald-600" aria-hidden="true" />,
+        };
+      case 'error':
+        return {
+          label: 'Erro no processamento',
+          tone: 'text-red-700',
+          icon: <AlertCircle className="w-4 h-4 text-red-600" aria-hidden="true" />,
+        };
+      default:
+        return {
+          label: 'Pronto',
+          tone: 'text-slate-600',
+          icon: <Clock className="w-4 h-4 text-slate-400" aria-hidden="true" />,
+        };
+    }
+  })();
+
+  const stepOrder: Array<{
+    key: string;
+    label: string;
+    done: boolean;
+    active: boolean;
+  }> = [
+    {
+      key: 'gen',
+      label: 'Gerando áudio...',
+      active: step === 'generating_audio',
+      done:
+        Boolean(audioBlob) &&
+        step !== 'generating_audio' &&
+        (step === 'audio_ready' ||
+          step === 'transcribing' ||
+          step === 'creating_subtitles' ||
+          step === 'ready'),
+    },
+    {
+      key: 'audio_ok',
+      label: 'Áudio gerado com sucesso.',
+      active: step === 'audio_ready',
+      done:
+        Boolean(audioBlob) &&
+        (step === 'transcribing' || step === 'creating_subtitles' || step === 'ready'),
+    },
+    {
+      key: 'groq',
+      label: 'Transcrevendo com Groq...',
+      active: step === 'transcribing',
+      done:
+        Boolean(transcription) &&
+        (step === 'creating_subtitles' || step === 'ready'),
+    },
+    {
+      key: 'srt',
+      label: 'Criando legendas...',
+      active: step === 'creating_subtitles',
+      done: Boolean(srtContent) && step === 'ready',
+    },
+    {
+      key: 'done',
+      label: 'Projeto pronto para download.',
+      active: false,
+      done: Boolean(audioBlob && srtContent) && step === 'ready',
+    },
+  ];
+
+  const canExport = Boolean(audioBlob && srtContent && !isProcessing);
+  const selectedLangLabel =
+    SUPPORTED_LANGUAGES.find((l) => l.code === language)?.label ?? language;
+  const selectedStyleLabel =
+    NARRATION_STYLES.find((s) => s.id === stylePreset)?.label ?? stylePreset;
+
+  return (
+    <div className="min-h-screen lg:h-screen flex flex-col bg-slate-50 text-slate-900 lg:overflow-hidden">
+      {/* Compact Header */}
+      <header className="h-14 shrink-0 bg-white border-b border-slate-200">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-full flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-7 h-7 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
+              <AudioWaveform className="w-4 h-4" aria-hidden="true" />
+            </div>
+            <h1 className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
+              AI Audio Studio
+            </h1>
+          </div>
+
+          {/* Mobile Panel Switcher (< lg) so mobile also avoids long vertical scroll */}
+          <div className="flex lg:hidden items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setMobilePanel('input')}
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                mobilePanel === 'input'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600'
+              }`}
+            >
+              1. Criação
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobilePanel('output')}
+              className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                mobilePanel === 'output'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600'
+              }`}
+            >
+              2. Resultado
+            </button>
+          </div>
+
+          <div
+            role="status"
+            aria-live="polite"
+            className={`flex items-center gap-2 text-xs sm:text-sm font-medium whitespace-nowrap shrink-0 ${statusIndicator.tone}`}
+          >
+            {statusIndicator.icon}
+            <span className="hidden sm:inline">{statusIndicator.label}</span>
+          </div>
+        </div>
+      </header>
+
+      {/* Error Strip */}
+      {errorMessage && (
+        <motion.div
+          initial={{ opacity: 0, y: -4 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.16 }}
+          role="alert"
+          className="shrink-0 bg-red-50 border-b border-red-200 px-4 sm:px-6 py-2.5"
+        >
+          <div className="max-w-[1440px] mx-auto flex items-center justify-between gap-3 text-xs sm:text-sm text-red-800">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
+              <span className="truncate">{errorMessage}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setErrorMessage(null)}
+              aria-label="Fechar aviso"
+              className="p-1 text-red-600 hover:text-red-900 rounded cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+        </motion.div>
+      )}
+
+      {/* Dual-Panel Workspace (Fits Viewport Without Long-Tail Scroll) */}
+      <main className="flex-1 min-h-0 max-w-[1440px] w-full mx-auto p-3 sm:p-4 lg:p-5 grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-5">
+        {/* PAINEL 1: CRIAÇÃO (Texto, Microfone + Revisor, Voz) */}
+        <form
+          onSubmit={handleGenerateAudioAndSubtitles}
+          className={`lg:col-span-6 bg-white border border-slate-200 rounded-xl flex flex-col md:flex-row min-h-[540px] lg:min-h-0 overflow-hidden ${
+            mobilePanel === 'input' ? 'flex' : 'hidden lg:flex'
+          }`}
+        >
+          {/* Internal Sidebar of Panel 1 */}
+          <aside
+            aria-label="Navegação do painel de criação"
+            className="w-full md:w-48 shrink-0 bg-slate-50/70 border-b md:border-b-0 md:border-r border-slate-200 p-3 flex flex-col justify-between gap-3"
+          >
+            <div className="space-y-2">
+              <p className="hidden md:block px-2 text-xs font-semibold text-slate-500">
+                Entrada & Voz
+              </p>
+              <nav className="flex md:flex-col gap-1 overflow-x-auto">
+                <button
+                  type="button"
+                  onClick={() => setLeftTab('text')}
+                  className={`flex items-center gap-2.5 px-2.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    leftTab === 'text'
+                      ? 'bg-white text-indigo-700 border border-slate-200 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70 border border-transparent'
+                  }`}
+                >
+                  <FilePenLine className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Texto</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setLeftTab('mic')}
+                  className={`flex items-center gap-2.5 px-2.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    leftTab === 'mic'
+                      ? 'bg-white text-indigo-700 border border-slate-200 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70 border border-transparent'
+                  }`}
+                >
+                  <Mic
+                    className={`w-4 h-4 shrink-0 ${
+                      dictationStatus === 'recording' ? 'text-red-600' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>Microfone</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setLeftTab('voice')}
+                  className={`flex items-center gap-2.5 px-2.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    leftTab === 'voice'
+                      ? 'bg-white text-indigo-700 border border-slate-200 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70 border border-transparent'
+                  }`}
+                >
+                  <Sliders className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Voz e Estilo</span>
+                </button>
+              </nav>
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 space-y-2.5">
+              <div className="hidden md:block text-xs text-slate-500 space-y-0.5 px-1">
+                <p className="truncate font-medium text-slate-700">
+                  {voice} · {selectedLangLabel}
+                </p>
+                <p className="truncate">{selectedStyleLabel}</p>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isProcessing || isDictatingOrReviewing || text.trim().length === 0}
+                className="w-full h-10 px-3 bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold rounded-lg inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-50 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 whitespace-nowrap cursor-pointer"
+              >
+                {isProcessing ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                    <span>Processando...</span>
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>GERAR ÁUDIO</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </aside>
+
+          {/* Main Content Area of Panel 1 */}
+          <div className="flex-1 min-w-0 min-h-0 p-4 sm:p-5 flex flex-col overflow-y-auto">
+            {leftTab === 'text' && (
+              <div className="flex-1 flex flex-col min-h-0">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100 shrink-0">
+                  <label htmlFor="narration-text" className="text-sm font-semibold text-slate-900">
+                    Texto para Narração
+                  </label>
+
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLeftTab('mic');
+                        if (dictationStatus === 'idle' || dictationStatus === 'reviewed') {
+                          void handleToggleMicrophone();
+                        }
+                      }}
+                      disabled={isProcessing || dictationStatus === 'reviewing'}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Mic className="w-3.5 h-3.5 text-indigo-600" aria-hidden="true" />
+                      <span>Narrar</span>
+                    </button>
+
+                    <span className="text-xs font-mono tabular-nums text-slate-500">
+                      {text.length} / {MAX_TEXT_LENGTH}
+                    </span>
+                  </div>
+                </div>
+
+                <textarea
+                  id="narration-text"
+                  value={text}
+                  onChange={(e) => {
+                    setText(e.target.value);
+                    if (dictationStatus === 'reviewed') {
+                      setDictationStatus('idle');
+                    }
+                  }}
+                  maxLength={MAX_TEXT_LENGTH}
+                  disabled={isProcessing || isDictatingOrReviewing}
+                  placeholder="Escreva ou cole aqui o texto para narração, ou use a aba Microfone para ditar com revisão automática..."
+                  className="w-full flex-1 min-h-[240px] p-3.5 text-sm sm:text-[15px] leading-relaxed text-slate-900 placeholder:text-slate-400 bg-slate-50/70 border border-slate-200 rounded-lg resize-none focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 disabled:opacity-60 transition-colors"
+                />
+
+                {dictationStatus === 'reviewed' && (
+                  <p className="mt-2.5 text-xs text-emerald-700 font-medium flex items-center gap-1.5 shrink-0">
+                    <CheckCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    Texto revisado pelo modelo revisor (palavras preservadas).
+                  </p>
+                )}
+              </div>
+            )}
+
+            {leftTab === 'mic' && (
+              <div className="flex-1 flex flex-col min-h-0 space-y-4">
+                <div className="pb-3 border-b border-slate-100 shrink-0">
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Ditado por Microfone e Revisão Obrigatória
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Sua fala é transcrita e estruturada pelo modelo revisor sem alterar suas palavras antes de gerar áudio.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 py-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleToggleMicrophone}
+                    disabled={isProcessing || dictationStatus === 'reviewing'}
+                    className={`h-10 px-4 text-xs sm:text-sm font-semibold rounded-lg inline-flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:pointer-events-none ${
+                      dictationStatus === 'recording'
+                        ? 'bg-red-600 hover:bg-red-700 text-white'
+                        : 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                    }`}
+                  >
+                    {dictationStatus === 'recording' ? (
+                      <>
+                        <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                        <span className="font-mono tabular-nums">
+                          Parar gravação ({Math.floor(recordingSeconds / 60)}:
+                          {String(recordingSeconds % 60).padStart(2, '0')})
+                        </span>
+                      </>
+                    ) : dictationStatus === 'reviewing' ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                        <span>Transcrevendo e revisando...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Mic className="w-4 h-4" aria-hidden="true" />
+                        <span>Iniciar gravação por voz</span>
+                      </>
+                    )}
+                  </button>
+
+                  {dictationStatus === 'reviewed' && (
+                    <span className="text-xs font-medium text-emerald-700 flex items-center gap-1.5">
+                      <CheckCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      Revisado e pronto para gerar áudio
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex-1 min-h-0 flex flex-col gap-3">
+                  <div className="flex-1 flex flex-col min-h-0">
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label
+                        htmlFor="reviewed-dictation-text"
+                        className="text-xs font-medium text-slate-600"
+                      >
+                        Texto revisado (enviado para narração)
+                      </label>
+                      <span className="text-xs font-mono tabular-nums text-slate-400">
+                        {text.length} / {MAX_TEXT_LENGTH}
+                      </span>
+                    </div>
+                    <textarea
+                      id="reviewed-dictation-text"
+                      value={text}
+                      onChange={(e) => {
+                        setText(e.target.value);
+                        if (dictationStatus === 'reviewed') {
+                          setDictationStatus('idle');
+                        }
+                      }}
+                      maxLength={MAX_TEXT_LENGTH}
+                      disabled={isProcessing || isDictatingOrReviewing}
+                      className="w-full flex-1 min-h-[140px] p-3 text-sm leading-relaxed text-slate-900 bg-slate-50/70 border border-slate-200 rounded-lg resize-none focus:outline-none focus:bg-white focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 disabled:opacity-60"
+                    />
+                  </div>
+
+                  {rawDictationText && (
+                    <div className="pt-2.5 border-t border-slate-100 text-xs text-slate-500 shrink-0">
+                      <span className="font-medium text-slate-700">
+                        Fala original reconhecida:
+                      </span>{' '}
+                      {rawDictationText}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {leftTab === 'voice' && (
+              <div className="space-y-4">
+                <div className="pb-3 border-b border-slate-100">
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Configurações de Voz (Gemini TTS)
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Escolha o idioma, a voz e o estilo da narração gerada.
+                  </p>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="select-language"
+                    className="block text-xs font-medium text-slate-600 mb-1.5"
+                  >
+                    Idioma
+                  </label>
+                  <select
+                    id="select-language"
+                    value={language}
+                    onChange={(e) => setLanguage(e.target.value)}
+                    disabled={isProcessing || isDictatingOrReviewing}
+                    className="w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 disabled:opacity-60"
+                  >
+                    {SUPPORTED_LANGUAGES.map((lang) => (
+                      <option key={lang.code} value={lang.code}>
+                        {lang.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="select-voice"
+                    className="block text-xs font-medium text-slate-600 mb-1.5"
+                  >
+                    Voz
+                  </label>
+                  <select
+                    id="select-voice"
+                    value={voice}
+                    onChange={(e) => setVoice(e.target.value)}
+                    disabled={isProcessing}
+                    className="w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 disabled:opacity-60"
+                  >
+                    {GEMINI_TTS_VOICES.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label} — {v.description}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="select-style"
+                    className="block text-xs font-medium text-slate-600 mb-1.5"
+                  >
+                    Estilo de Narração
+                  </label>
+                  <select
+                    id="select-style"
+                    value={stylePreset}
+                    onChange={(e) => setStylePreset(e.target.value)}
+                    disabled={isProcessing}
+                    className="w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 disabled:opacity-60"
+                  >
+                    {NARRATION_STYLES.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {stylePreset === 'custom' && (
+                  <div>
+                    <label
+                      htmlFor="custom-style"
+                      className="block text-xs font-medium text-slate-600 mb-1.5"
+                    >
+                      Descreva o estilo desejado
+                    </label>
+                    <input
+                      id="custom-style"
+                      type="text"
+                      value={customStyle}
+                      onChange={(e) => setCustomStyle(e.target.value)}
+                      disabled={isProcessing}
+                      placeholder="Ex: Tom cinematográfico pausado e inspirador"
+                      className="w-full h-10 px-3 text-sm text-slate-900 bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 disabled:opacity-60"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </form>
+
+        {/* PAINEL 2: RESULTADO (Reprodutor, Transcrição Palavra por Palavra, SRT, Exportação) */}
+        <section
+          aria-label="Painel de áudio, transcrição e exportação"
+          className={`lg:col-span-6 bg-white border border-slate-200 rounded-xl flex flex-col md:flex-row min-h-[540px] lg:min-h-0 overflow-hidden ${
+            mobilePanel === 'output' ? 'flex' : 'hidden lg:flex'
+          }`}
+        >
+          {/* Internal Sidebar of Panel 2 */}
+          <aside
+            aria-label="Navegação do painel de resultado"
+            className="w-full md:w-48 shrink-0 bg-slate-50/70 border-b md:border-b-0 md:border-r border-slate-200 p-3 flex flex-col justify-between gap-3"
+          >
+            <div className="space-y-2">
+              <p className="hidden md:block px-2 text-xs font-semibold text-slate-500">
+                Áudio & Legendas
+              </p>
+              <nav className="flex md:flex-col gap-1 overflow-x-auto">
+                <button
+                  type="button"
+                  onClick={() => setRightTab('words')}
+                  className={`flex items-center gap-2.5 px-2.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    rightTab === 'words'
+                      ? 'bg-white text-indigo-700 border border-slate-200 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70 border border-transparent'
+                  }`}
+                >
+                  <AlignLeft className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Palavras</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRightTab('text')}
+                  className={`flex items-center gap-2.5 px-2.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    rightTab === 'text'
+                      ? 'bg-white text-indigo-700 border border-slate-200 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70 border border-transparent'
+                  }`}
+                >
+                  <FileText className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Texto</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRightTab('srt')}
+                  className={`flex items-center gap-2.5 px-2.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    rightTab === 'srt'
+                      ? 'bg-white text-indigo-700 border border-slate-200 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70 border border-transparent'
+                  }`}
+                >
+                  <Captions className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Legendas (.srt)</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setRightTab('progress')}
+                  className={`flex items-center gap-2.5 px-2.5 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    rightTab === 'progress'
+                      ? 'bg-white text-indigo-700 border border-slate-200 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70 border border-transparent'
+                  }`}
+                >
+                  <ListChecks className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Progresso</span>
+                </button>
+              </nav>
+            </div>
+
+            <div className="pt-3 border-t border-slate-200 space-y-2">
+              <button
+                type="button"
+                onClick={handleDownloadZip}
+                disabled={!canExport || isExportingZip}
+                className="w-full h-10 px-3 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-45 disabled:pointer-events-none whitespace-nowrap cursor-pointer"
+              >
+                {isExportingZip ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                    <span>Empacotando...</span>
+                  </>
+                ) : (
+                  <>
+                    <FileArchive className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>BAIXAR PROJETO</span>
+                  </>
+                )}
+              </button>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleDownloadAudio}
+                  disabled={!audioBlob || isProcessing}
+                  className="h-9 px-2 text-xs font-medium rounded-md border border-slate-200 text-slate-700 bg-white hover:bg-slate-50 inline-flex items-center justify-center gap-1 disabled:opacity-45 disabled:pointer-events-none whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>Áudio</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadSrt}
+                  disabled={!srtContent || isProcessing}
+                  className="h-9 px-2 text-xs font-medium rounded-md border border-slate-200 text-slate-700 bg-white hover:bg-slate-50 inline-flex items-center justify-center gap-1 disabled:opacity-45 disabled:pointer-events-none whitespace-nowrap cursor-pointer"
+                >
+                  <FileText className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>SRT</span>
+                </button>
+              </div>
+            </div>
+          </aside>
+
+          {/* Main Content Area of Panel 2 */}
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+            {/* Pinned Slim Audio Player */}
+            <AudioPlayer
+              key={audioUrl || 'empty'}
+              audioUrl={audioUrl}
+              durationHint={audioDuration}
+              sizeBytes={audioSizeBytes}
+              onDownloadAudio={handleDownloadAudio}
+              disabled={isProcessing}
+              embedded
+            />
+
+            {/* Scrollable Body of Panel 2 */}
+            <div className="flex-1 min-h-0 p-4 sm:p-5 flex flex-col overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100 shrink-0">
+                <div className="flex items-baseline gap-2.5 min-w-0">
+                  <h2 className="text-sm font-semibold text-slate-900 whitespace-nowrap">
+                    {rightTab === 'words'
+                      ? 'Transcrição Palavra por Palavra'
+                      : rightTab === 'text'
+                        ? 'Texto Reconhecido (Groq)'
+                        : rightTab === 'srt'
+                          ? 'Legendas (legendas.srt)'
+                          : 'Etapas do Processamento'}
+                  </h2>
+                  {transcription && rightTab !== 'progress' && (
+                    <span className="text-xs font-mono tabular-nums text-slate-500 truncate">
+                      {transcription.words.length} palavras · {transcription.segments.length}{' '}
+                      segmentos
+                    </span>
+                  )}
+                </div>
+
+                {audioBlob && (
+                  <button
+                    type="button"
+                    onClick={handleRetryTranscription}
+                    disabled={isProcessing}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-slate-200 text-slate-700 bg-white hover:bg-slate-50 disabled:opacity-45 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${step === 'transcribing' ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    Transcrever novamente
+                  </button>
+                )}
+              </div>
+
+              {rightTab === 'progress' ? (
+                <div className="flex-1 overflow-y-auto pr-1 space-y-4">
+                  <ol className="space-y-2.5">
+                    {stepOrder.map((item) => (
+                      <li key={item.key} className="flex items-center gap-3 text-sm">
+                        <span
+                          className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 border ${
+                            item.done
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-600'
+                              : item.active
+                                ? 'bg-indigo-50 border-indigo-200 text-indigo-600'
+                                : 'bg-slate-50 border-slate-200 text-slate-400'
+                          }`}
+                        >
+                          {item.done ? (
+                            <Check className="w-3 h-3" aria-hidden="true" />
+                          ) : item.active ? (
+                            <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <span className="w-1.5 h-1.5 rounded-full bg-slate-300" />
+                          )}
+                        </span>
+                        <span
+                          className={
+                            item.done
+                              ? 'text-slate-900 font-medium'
+                              : item.active
+                                ? 'text-indigo-700 font-medium'
+                                : 'text-slate-500'
+                          }
+                        >
+                          {item.label}
+                        </span>
+                      </li>
+                    ))}
+                  </ol>
+
+                  <p className="pt-3 border-t border-slate-100 text-xs text-slate-500">
+                    O arquivo <span className="font-mono text-slate-700">Meu_Projeto.zip</span>{' '}
+                    inclui exclusivamente <span className="font-mono">audio.wav</span> e{' '}
+                    <span className="font-mono">legendas.srt</span>.
+                  </p>
+                </div>
+              ) : step === 'transcribing' || step === 'creating_subtitles' ? (
+                <div className="flex-1 flex flex-col items-center justify-center text-center gap-2">
+                  <Loader2 className="w-6 h-6 animate-spin text-indigo-600" aria-hidden="true" />
+                  <p className="text-sm font-medium text-slate-800">{statusIndicator.label}</p>
+                  <p className="text-xs text-slate-500 max-w-xs">
+                    A Groq está extraindo os timestamps individuais de cada palavra pronunciada.
+                  </p>
+                </div>
+              ) : transcription ? (
+                rightTab === 'words' ? (
+                  <div className="flex-1 overflow-y-auto pr-1 space-y-0.5">
+                    {transcription.words.length > 0 ? (
+                      transcription.words.map((w, idx) => (
+                        <div
+                          key={`${idx}-${w.start}-${w.word}`}
+                          className="flex items-baseline gap-4 text-sm py-1.5 px-2 rounded-md hover:bg-slate-50 border-b border-slate-100 last:border-b-0"
+                        >
+                          <span className="text-xs font-mono tabular-nums text-slate-400 shrink-0">
+                            {formatWordTime(w.start)}
+                          </span>
+                          <span className="text-slate-900 font-medium">{w.word}</span>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-sm text-slate-500 py-4">
+                        Nenhuma palavra com timestamp retornada.
+                      </p>
+                    )}
+                  </div>
+                ) : rightTab === 'text' ? (
+                  <div className="flex-1 overflow-y-auto pr-1 space-y-4">
+                    <p className="text-sm leading-relaxed text-slate-800">
+                      {transcription.text || 'Nenhum texto reconhecido.'}
+                    </p>
+
+                    {transcription.segments.length > 0 && (
+                      <div className="border-t border-slate-100 pt-3 space-y-1.5">
+                        {transcription.segments.map((seg) => (
+                          <div
+                            key={seg.id}
+                            className="flex items-baseline gap-3 text-xs py-1.5 border-b border-slate-50 last:border-b-0"
+                          >
+                            <span className="font-mono tabular-nums text-slate-400 shrink-0">
+                              {formatSegmentTime(seg.start)} → {formatSegmentTime(seg.end)}
+                            </span>
+                            <span className="text-slate-700 leading-relaxed">{seg.text}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex-1 min-h-0 flex flex-col gap-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
+                      <span className="text-xs text-slate-500">Granularidade SRT:</span>
+                      <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-md">
+                        <button
+                          type="button"
+                          onClick={() => setSrtMode('word')}
+                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                            srtMode === 'word'
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Palavra por palavra
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSrtMode('segment')}
+                          className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                            srtMode === 'segment'
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Por frases
+                        </button>
+                      </div>
+                    </div>
+
+                    <pre className="flex-1 min-h-0 p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono leading-relaxed text-slate-800 whitespace-pre-wrap overflow-y-auto">
+                      {srtContent || 'Nenhuma legenda gerada.'}
+                    </pre>
+                  </div>
+                )
+              ) : (
+                <div className="flex-1 flex items-center justify-center text-center text-sm text-slate-500 px-4">
+                  Gere um áudio para visualizar a transcrição palavra por palavra e baixar o pacote ZIP.
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+}
