@@ -31,7 +31,7 @@ export async function reviewDictatedText(
   }
 
   const langInfo = SUPPORTED_LANGUAGES.find((l) => l.code === languageCode);
-  const langLabel = langInfo ? langInfo.promptName : 'Portuguese';
+  const langLabel = langInfo ? langInfo.promptName : 'Brazilian Portuguese';
 
   const ai = getReviewerClient();
 
@@ -97,7 +97,7 @@ export async function generateProjectTitle(
   }
 
   const langInfo = SUPPORTED_LANGUAGES.find((l) => l.code === languageCode);
-  const langLabel = langInfo ? langInfo.promptName : 'Portuguese';
+  const langLabel = langInfo ? langInfo.promptName : 'Brazilian Portuguese';
 
   try {
     const ai = getReviewerClient();

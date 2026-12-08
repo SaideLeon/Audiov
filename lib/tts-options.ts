@@ -2,6 +2,7 @@ export interface LanguageOption {
   code: string;
   label: string;
   promptName: string;
+  ttsLanguageCode?: string;
 }
 
 export interface VoiceOption {
@@ -17,7 +18,12 @@ export interface StyleOption {
 }
 
 export const SUPPORTED_LANGUAGES: LanguageOption[] = [
-  { code: 'pt', label: 'Português', promptName: 'Portuguese' },
+  {
+    code: 'pt',
+    label: 'Português (Brasil)',
+    promptName: 'Brazilian Portuguese',
+    ttsLanguageCode: 'pt-BR',
+  },
   { code: 'en', label: 'Inglês (English)', promptName: 'English' },
   { code: 'es', label: 'Espanhol (Español)', promptName: 'Spanish' },
   { code: 'fr', label: 'Francês (Français)', promptName: 'French' },

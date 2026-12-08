@@ -132,7 +132,12 @@ export async function generateGeminiTts(params: GenerateTtsParams): Promise<Gene
       ? presetStyle.instruction
       : (params.style || '').trim() || 'Clear, natural, balanced studio narration';
 
-  const combinedStyle = `${styleText}. Speak naturally in ${languageInfo.promptName}.`;
+  const languageDirective =
+    languageInfo.code === 'pt'
+      ? 'Speak naturally in Brazilian Portuguese (pt-BR) with an authentic Brazilian accent and cadence. Never use European Portuguese (pt-PT).'
+      : `Speak naturally in ${languageInfo.promptName}.`;
+
+  const combinedStyle = `${styleText}. ${languageDirective}`;
 
   const ai = getGeminiClient();
 
@@ -154,6 +159,9 @@ export async function generateGeminiTts(params: GenerateTtsParams): Promise<Gene
     config: {
       responseModalities: ['AUDIO'],
       speechConfig: {
+        ...(languageInfo.ttsLanguageCode
+          ? { languageCode: languageInfo.ttsLanguageCode }
+          : {}),
         voiceConfig: {
           prebuiltVoiceConfig: {
             voiceName: voiceInfo.id,
