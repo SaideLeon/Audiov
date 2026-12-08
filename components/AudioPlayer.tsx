@@ -95,17 +95,17 @@ export default function AudioPlayer({
       aria-label="Reprodutor de áudio"
       className={
         embedded
-          ? 'px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-white shrink-0'
-          : 'bg-white border border-slate-200 rounded-xl p-5 sm:p-6'
+          ? 'px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shrink-0'
+          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 sm:p-6'
       }
     >
       <div className="flex items-center justify-between gap-3 mb-2.5">
         <div className="flex items-baseline gap-2.5 min-w-0">
-          <h2 className="text-sm font-semibold text-slate-900 whitespace-nowrap">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
             Reprodutor de Áudio
           </h2>
           {audioUrl && (
-            <span className="text-xs text-slate-500 font-mono tabular-nums truncate">
+            <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
               WAV · 24 kHz{sizeBytes ? ` · ${formatFileSize(sizeBytes)}` : ''}
             </span>
           )}
@@ -115,7 +115,7 @@ export default function AudioPlayer({
           type="button"
           onClick={onDownloadAudio}
           disabled={!audioUrl || disabled}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-slate-200 text-slate-700 bg-white hover:bg-slate-50 hover:text-slate-900 disabled:opacity-45 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-white disabled:opacity-45 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Download className="w-3.5 h-3.5" aria-hidden="true" />
           Baixar WAV
@@ -148,7 +148,7 @@ export default function AudioPlayer({
               type="button"
               onClick={togglePlay}
               aria-label={isPlaying ? 'Pausar narração' : 'Reproduzir narração'}
-              className="w-9 h-9 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-2 cursor-pointer"
+              className="w-9 h-9 rounded-full bg-indigo-600 hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-600 text-white flex items-center justify-center shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-slate-900 cursor-pointer"
             >
               {isPlaying ? (
                 <Pause className="w-3.5 h-3.5" aria-hidden="true" />
@@ -157,7 +157,7 @@ export default function AudioPlayer({
               )}
             </button>
 
-            <span className="text-xs font-mono tabular-nums text-slate-600 whitespace-nowrap shrink-0 min-w-[78px]">
+            <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0 min-w-[78px]">
               {formatTime(currentTime)} / {formatTime(effectiveDuration)}
             </span>
 
@@ -171,19 +171,19 @@ export default function AudioPlayer({
                 value={Math.min(currentTime, effectiveDuration > 0 ? effectiveDuration : 1)}
                 onChange={handleSeek}
                 style={{
-                  background: `linear-gradient(to right, #4f46e5 ${progressPercent}%, #e2e8f0 ${progressPercent}%)`,
+                  background: `linear-gradient(to right, #4f46e5 ${progressPercent}%, var(--slider-track) ${progressPercent}%)`,
                 }}
-                className="w-full h-1.5 rounded-full appearance-none cursor-pointer accent-indigo-600"
+                className="w-full h-1.5 rounded-full appearance-none cursor-pointer accent-indigo-600 dark:accent-indigo-400"
               />
             </div>
           </div>
 
-          <div className="flex items-center gap-2 sm:w-28 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 sm:border-l border-slate-100 sm:pl-3">
+          <div className="flex items-center gap-2 sm:w-28 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 sm:border-l border-slate-100 dark:border-slate-800 sm:pl-3">
             <button
               type="button"
               onClick={toggleMute}
               aria-label={isMuted || volume === 0 ? 'Ativar som' : 'Silenciar'}
-              className="p-1 text-slate-600 hover:text-slate-900 rounded-md transition-colors cursor-pointer"
+              className="p-1 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded-md transition-colors cursor-pointer"
             >
               {isMuted || volume === 0 ? (
                 <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
@@ -199,14 +199,16 @@ export default function AudioPlayer({
               step={0.05}
               value={isMuted ? 0 : volume}
               onChange={handleVolumeChange}
-              className="w-full h-1.5 bg-slate-200 rounded-full appearance-none cursor-pointer accent-indigo-600"
+              className="w-full h-1.5 bg-slate-200 dark:bg-slate-700 rounded-full appearance-none cursor-pointer accent-indigo-600 dark:accent-indigo-400"
             />
           </div>
         </div>
       ) : (
-        <div className="py-1.5 text-xs text-slate-500 flex items-center justify-between gap-4">
+        <div className="py-1.5 text-xs text-slate-500 dark:text-slate-400 flex items-center justify-between gap-4">
           <span>Gere o áudio no painel ao lado para ouvir e baixar o WAV.</span>
-          <span className="font-mono tabular-nums text-slate-400 shrink-0">0:00 / 0:00</span>
+          <span className="font-mono tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
+            0:00 / 0:00
+          </span>
         </div>
       )}
     </section>
