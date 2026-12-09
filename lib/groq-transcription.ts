@@ -40,14 +40,215 @@ interface WavMetadata {
   dataSize: number;
 }
 
-function getGroqClient(): Groq {
-  const apiKey = process.env.GROQ_API_KEY;
-  if (!apiKey) {
-    throw new Error(
-      'Chave da API da Groq não configurada no servidor (GROQ_API_KEY).'
+export class GroqTranscriptionError extends Error {
+  readonly statusCode: number;
+  readonly stage: string;
+  readonly details?: string;
+
+  constructor(
+    message: string,
+    options: { statusCode?: number; stage?: string; details?: string; cause?: unknown } = {}
+  ) {
+    super(message);
+    this.name = 'GroqTranscriptionError';
+    this.statusCode = options.statusCode ?? 500;
+    this.stage = options.stage ?? 'groq_api';
+    this.details = options.details;
+    if (options.cause !== undefined) {
+      this.cause = options.cause;
+    }
+  }
+}
+
+function maskSecrets(input: string): string {
+  return input.replace(/gsk_[A-Za-z0-9_-]{8,}/g, 'gsk_***');
+}
+
+function extractErrorCauseChain(error: unknown): string | undefined {
+  const parts: string[] = [];
+  let current: unknown = error;
+  const seen = new Set<unknown>();
+
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
+    if (seen.has(current)) break;
+    seen.add(current);
+
+    const rec = current as {
+      code?: unknown;
+      errno?: unknown;
+      syscall?: unknown;
+      hostname?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+
+    const meta: string[] = [];
+    if (typeof rec.code === 'string' && rec.code) meta.push(rec.code);
+    if (typeof rec.syscall === 'string' && rec.syscall) meta.push(rec.syscall);
+    if (typeof rec.hostname === 'string' && rec.hostname) meta.push(rec.hostname);
+
+    const msg = typeof rec.message === 'string' ? rec.message.trim() : '';
+    if (depth > 0 && (msg || meta.length > 0)) {
+      const piece = [meta.join('/'), msg].filter(Boolean).join(': ');
+      if (piece && !parts.includes(piece)) {
+        parts.push(piece);
+      }
+    } else if (depth === 0 && meta.length > 0) {
+      parts.push(meta.join('/'));
+    }
+
+    current = rec.cause;
+  }
+
+  return parts.length > 0 ? maskSecrets(parts.join(' -> ')) : undefined;
+}
+
+function extractGroqBodyMessage(errorBody: unknown): string | undefined {
+  if (!errorBody) return undefined;
+  if (typeof errorBody === 'string') return errorBody.trim() || undefined;
+  if (typeof errorBody === 'object') {
+    const rec = errorBody as {
+      message?: unknown;
+      error?: unknown;
+      code?: unknown;
+      type?: unknown;
+    };
+    if (rec.error && typeof rec.error === 'object') {
+      const nested = rec.error as { message?: unknown; code?: unknown; type?: unknown };
+      const nestedMsg =
+        typeof nested.message === 'string' ? nested.message.trim() : undefined;
+      const meta = [nested.type, nested.code]
+        .filter((v): v is string => typeof v === 'string' && v.length > 0)
+        .join('/');
+      if (nestedMsg) {
+        return meta ? `${nestedMsg} [${meta}]` : nestedMsg;
+      }
+    }
+    if (typeof rec.error === 'string' && rec.error.trim()) {
+      return rec.error.trim();
+    }
+    if (typeof rec.message === 'string' && rec.message.trim()) {
+      return rec.message.trim();
+    }
+    try {
+      return JSON.stringify(errorBody);
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+export function normalizeGroqError(error: unknown, contextLabel = 'transcrição'): GroqTranscriptionError {
+  if (error instanceof GroqTranscriptionError) {
+    return error;
+  }
+
+  if (error instanceof Groq.APIConnectionTimeoutError) {
+    const causeDetail = extractErrorCauseChain(error);
+    return new GroqTranscriptionError(
+      `Tempo limite esgotado ao conectar à API da Groq durante a ${contextLabel}.${causeDetail ? ` Causa: ${causeDetail}` : ''}`,
+      {
+        statusCode: 504,
+        stage: 'groq_connection',
+        details: causeDetail,
+        cause: error,
+      }
     );
   }
-  return new Groq({ apiKey });
+
+  if (error instanceof Groq.APIConnectionError) {
+    const causeDetail = extractErrorCauseChain(error);
+    const baseMsg = maskSecrets(error.message || 'Connection error.');
+    return new GroqTranscriptionError(
+      `Falha de conexão com a API da Groq (${baseMsg})${causeDetail ? ` — ${causeDetail}` : ''}.`,
+      {
+        statusCode: 502,
+        stage: 'groq_connection',
+        details: causeDetail || baseMsg,
+        cause: error,
+      }
+    );
+  }
+
+  if (error instanceof Groq.APIError) {
+    const status = typeof error.status === 'number' ? error.status : 502;
+    const bodyMessage = extractGroqBodyMessage(error.error);
+    const rawMsg = maskSecrets(bodyMessage || error.message || `HTTP ${status}`);
+    const requestId =
+      error.headers && typeof error.headers.get === 'function'
+        ? error.headers.get('x-request-id') || undefined
+        : undefined;
+
+    let friendlyPrefix = `Erro da API Groq (HTTP ${status})`;
+    if (status === 401) {
+      friendlyPrefix = 'Chave da API da Groq inválida ou recusada (HTTP 401)';
+    } else if (status === 403) {
+      friendlyPrefix = 'Acesso bloqueado ou sem permissão na API da Groq (HTTP 403)';
+    } else if (status === 400 || status === 422) {
+      friendlyPrefix = `Requisição rejeitada pela API da Groq (HTTP ${status})`;
+    } else if (status === 413) {
+      friendlyPrefix = 'Arquivo de áudio excede o limite aceito pela Groq (HTTP 413)';
+    } else if (status === 429) {
+      friendlyPrefix = 'Limite de taxa ou cota da API da Groq atingido (HTTP 429)';
+    } else if (status >= 500) {
+      friendlyPrefix = `Serviço da Groq indisponível no momento (HTTP ${status})`;
+    }
+
+    const detailsParts = [rawMsg];
+    if (requestId) detailsParts.push(`request-id: ${requestId}`);
+
+    return new GroqTranscriptionError(`${friendlyPrefix}: ${rawMsg}`, {
+      statusCode: status,
+      stage: 'groq_api',
+      details: detailsParts.join(' | '),
+      cause: error,
+    });
+  }
+
+  if (error instanceof Error) {
+    const causeDetail = extractErrorCauseChain(error);
+    const cleanMsg = maskSecrets(error.message || 'Erro desconhecido.');
+    return new GroqTranscriptionError(
+      causeDetail && !cleanMsg.includes(causeDetail)
+        ? `${cleanMsg} (${causeDetail})`
+        : cleanMsg,
+      {
+        statusCode: 500,
+        stage: 'groq_internal',
+        details: causeDetail,
+        cause: error,
+      }
+    );
+  }
+
+  return new GroqTranscriptionError(
+    `Erro inesperado na Groq durante a ${contextLabel}: ${maskSecrets(String(error))}`,
+    {
+      statusCode: 500,
+      stage: 'groq_unknown',
+    }
+  );
+}
+
+function getGroqClient(): Groq {
+  const rawKey = process.env.GROQ_API_KEY;
+  const apiKey = rawKey ? rawKey.trim().replace(/^["']|["']$/g, '') : '';
+  if (!apiKey) {
+    throw new GroqTranscriptionError(
+      'Chave da API da Groq não configurada no servidor (GROQ_API_KEY). Configure a variável de ambiente GROQ_API_KEY nas configurações/secrets do ambiente de produção.',
+      {
+        statusCode: 500,
+        stage: 'config',
+        details: 'process.env.GROQ_API_KEY ausente ou vazia',
+      }
+    );
+  }
+  return new Groq({
+    apiKey,
+    timeout: 120_000,
+    maxRetries: 2,
+  });
 }
 
 function parseWavMetadata(wavBuffer: Buffer): WavMetadata {
@@ -157,22 +358,42 @@ export async function transcribeWithGroq(
   language: string
 ): Promise<TranscriptionResult> {
   if (!wavBuffer || wavBuffer.length === 0) {
-    throw new Error('O arquivo de áudio para transcrição está vazio.');
+    throw new GroqTranscriptionError('O arquivo de áudio para transcrição está vazio.', {
+      statusCode: 400,
+      stage: 'validation',
+    });
   }
 
   if (wavBuffer.length > MAX_AUDIO_UPLOAD_BYTES) {
-    throw new Error(
-      'O arquivo de áudio excede o limite máximo suportado de 100 MB.'
+    throw new GroqTranscriptionError(
+      'O arquivo de áudio excede o limite máximo suportado de 100 MB.',
+      {
+        statusCode: 413,
+        stage: 'validation',
+      }
     );
   }
 
   const languageInfo = SUPPORTED_LANGUAGES.find((l) => l.code === language);
   if (!languageInfo) {
-    throw new Error('Idioma inválido para transcrição.');
+    throw new GroqTranscriptionError(`Idioma inválido para transcrição: "${language}".`, {
+      statusCode: 400,
+      stage: 'validation',
+    });
   }
 
   const groq = getGroqClient();
-  const chunks = splitWavIntoChunks(wavBuffer);
+  let chunks: Array<{ buffer: Buffer; offsetSeconds: number; durationSeconds: number }>;
+  try {
+    chunks = splitWavIntoChunks(wavBuffer);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Falha ao analisar cabeçalho WAV.';
+    throw new GroqTranscriptionError(msg, {
+      statusCode: 400,
+      stage: 'wav_parse',
+      cause: err,
+    });
+  }
 
   const combinedTextParts: string[] = [];
   const combinedSegments: TranscriptionSegment[] = [];
@@ -182,18 +403,29 @@ export async function transcribeWithGroq(
 
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i];
-    const file = await toFile(chunk.buffer, `audio_part_${i + 1}.wav`, {
-      type: 'audio/wav',
-    });
+    let rawResponse: GroqVerboseResponse;
+    try {
+      const file = await toFile(chunk.buffer, `audio_part_${i + 1}.wav`, {
+        type: 'audio/wav',
+      });
 
-    const rawResponse = (await groq.audio.transcriptions.create({
-      file,
-      model: GROQ_WHISPER_MODEL,
-      language: languageInfo.code,
-      response_format: 'verbose_json',
-      timestamp_granularities: ['word', 'segment'],
-      temperature: 0,
-    })) as unknown as GroqVerboseResponse;
+      rawResponse = (await groq.audio.transcriptions.create({
+        file,
+        model: GROQ_WHISPER_MODEL,
+        language: languageInfo.code,
+        response_format: 'verbose_json',
+        timestamp_granularities: ['word', 'segment'],
+        temperature: 0,
+      })) as unknown as GroqVerboseResponse;
+    } catch (err) {
+      const normalized = normalizeGroqError(
+        err,
+        chunks.length > 1
+          ? `transcrição (parte ${i + 1}/${chunks.length})`
+          : 'transcrição'
+      );
+      throw normalized;
+    }
 
     if (rawResponse.language) {
       detectedLanguage = rawResponse.language;
@@ -245,34 +477,55 @@ export async function transcribeDictationAudio(
   language: string
 ): Promise<string> {
   if (!audioBuffer || audioBuffer.length === 0) {
-    throw new Error('A gravação de áudio está vazia.');
+    throw new GroqTranscriptionError('A gravação de áudio está vazia.', {
+      statusCode: 400,
+      stage: 'validation',
+    });
   }
 
   if (audioBuffer.length > MAX_CHUNK_BYTES) {
-    throw new Error(
-      'A gravação excede o limite de 23 MB suportado pela transcrição.'
+    throw new GroqTranscriptionError(
+      'A gravação excede o limite de 23 MB suportado pela transcrição.',
+      {
+        statusCode: 413,
+        stage: 'validation',
+      }
     );
   }
 
   const languageInfo = SUPPORTED_LANGUAGES.find((l) => l.code === language);
   if (!languageInfo) {
-    throw new Error('Idioma inválido para transcrição do microfone.');
+    throw new GroqTranscriptionError('Idioma inválido para transcrição do microfone.', {
+      statusCode: 400,
+      stage: 'validation',
+    });
   }
 
   const groq = getGroqClient();
-  const file = await toFile(audioBuffer, filename, { type: mimeType });
 
-  const rawResponse = (await groq.audio.transcriptions.create({
-    file,
-    model: GROQ_WHISPER_MODEL,
-    language: languageInfo.code,
-    response_format: 'verbose_json',
-    temperature: 0,
-  })) as unknown as GroqVerboseResponse;
+  let rawResponse: GroqVerboseResponse;
+  try {
+    const file = await toFile(audioBuffer, filename, { type: mimeType });
+    rawResponse = (await groq.audio.transcriptions.create({
+      file,
+      model: GROQ_WHISPER_MODEL,
+      language: languageInfo.code,
+      response_format: 'verbose_json',
+      temperature: 0,
+    })) as unknown as GroqVerboseResponse;
+  } catch (err) {
+    throw normalizeGroqError(err, 'transcrição do microfone');
+  }
 
   const text = (rawResponse.text ?? '').trim();
   if (!text) {
-    throw new Error('Não foi possível reconhecer fala no áudio gravado.');
+    throw new GroqTranscriptionError(
+      'Não foi possível reconhecer fala no áudio gravado.',
+      {
+        statusCode: 400,
+        stage: 'groq_empty',
+      }
+    );
   }
 
   return text;

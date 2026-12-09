@@ -1,10 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { transcribeDictationAudio } from '@/lib/groq-transcription';
+import {
+  GroqTranscriptionError,
+  normalizeGroqError,
+  transcribeDictationAudio,
+} from '@/lib/groq-transcription';
 import { reviewDictatedText } from '@/lib/text-reviewer';
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 const MAX_DICTATION_BYTES = 23 * 1024 * 1024;
+
+function isBlobLike(value: unknown): value is Blob {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as Blob).arrayBuffer === 'function' &&
+    typeof (value as Blob).size === 'number'
+  );
+}
 
 function normalizeAudioExtension(mimeType: string): { ext: string; cleanMime: string } {
   const baseMime = mimeType.split(';')[0].trim().toLowerCase();
@@ -20,27 +34,40 @@ function normalizeAudioExtension(mimeType: string): { ext: string; cleanMime: st
 
 export async function POST(req: NextRequest) {
   try {
-    const formData = await req.formData();
+    let formData: FormData;
+    try {
+      formData = await req.formData();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return NextResponse.json(
+        {
+          error: `Falha ao ler gravação enviada ao servidor: ${msg}`,
+          stage: 'request_parse',
+        },
+        { status: 400 }
+      );
+    }
+
     const audioFile = formData.get('audio');
     const langField = formData.get('language');
 
-    if (!(audioFile instanceof Blob)) {
+    if (!isBlobLike(audioFile)) {
       return NextResponse.json(
-        { error: 'Gravação de áudio obrigatória no campo "audio".' },
+        { error: 'Gravação de áudio obrigatória no campo "audio".', stage: 'validation' },
         { status: 400 }
       );
     }
 
     if (audioFile.size === 0) {
       return NextResponse.json(
-        { error: 'A gravação de áudio está vazia.' },
+        { error: 'A gravação de áudio está vazia.', stage: 'validation' },
         { status: 400 }
       );
     }
 
     if (audioFile.size > MAX_DICTATION_BYTES) {
       return NextResponse.json(
-        { error: 'A gravação excede o limite máximo de 23 MB.' },
+        { error: 'A gravação excede o limite máximo de 23 MB.', stage: 'validation' },
         { status: 413 }
       );
     }
@@ -67,23 +94,34 @@ export async function POST(req: NextRequest) {
       reviewedText,
     });
   } catch (error) {
-    const message =
-      error instanceof Error
-        ? error.message
-        : 'Erro inesperado ao transcrever e revisar o texto gravado.';
+    const normalized =
+      error instanceof GroqTranscriptionError
+        ? error
+        : error instanceof Error &&
+            (error.message.includes('GEMINI') || error.message.includes('revisor'))
+          ? new GroqTranscriptionError(error.message, { statusCode: 500, stage: 'reviewer' })
+          : normalizeGroqError(error, 'ditado');
 
-    const lower = message.toLowerCase();
     const status =
-      lower.includes('não configurada')
-        ? 500
-        : lower.includes('vazia') || lower.includes('inválid') || lower.includes('nenhuma fala')
-          ? 400
-          : lower.includes('excede') || lower.includes('413')
-            ? 413
-            : lower.includes('429')
-              ? 429
-              : 500;
+      normalized.statusCode >= 400 && normalized.statusCode <= 599
+        ? normalized.statusCode
+        : 500;
 
-    return NextResponse.json({ error: message }, { status });
+    console.error('[api/dictate-review] Error:', {
+      stage: normalized.stage,
+      statusCode: status,
+      message: normalized.message,
+      details: normalized.details,
+    });
+
+    return NextResponse.json(
+      {
+        error: normalized.message,
+        stage: normalized.stage,
+        statusCode: status,
+        ...(normalized.details ? { details: normalized.details } : {}),
+      },
+      { status }
+    );
   }
 }

@@ -1,8 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { MAX_AUDIO_UPLOAD_BYTES, transcribeWithGroq } from '@/lib/groq-transcription';
+import {
+  GroqTranscriptionError,
+  MAX_AUDIO_UPLOAD_BYTES,
+  normalizeGroqError,
+  transcribeWithGroq,
+} from '@/lib/groq-transcription';
 import { generateSrt } from '@/lib/subtitle-generator';
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+function isBlobLike(value: unknown): value is Blob {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as Blob).arrayBuffer === 'function' &&
+    typeof (value as Blob).size === 'number'
+  );
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -11,27 +26,49 @@ export async function POST(req: NextRequest) {
     let language = 'pt';
 
     if (contentType.includes('multipart/form-data')) {
-      const formData = await req.formData();
+      let formData: FormData;
+      try {
+        formData = await req.formData();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return NextResponse.json(
+          {
+            error: `Falha ao ler o envio multipart/form-data no servidor: ${msg}`,
+            stage: 'request_parse',
+          },
+          { status: 400 }
+        );
+      }
+
       const audioFile = formData.get('audio');
       const langField = formData.get('language');
 
-      if (!(audioFile instanceof Blob)) {
+      if (!isBlobLike(audioFile)) {
         return NextResponse.json(
-          { error: 'Arquivo de áudio WAV obrigatório no campo "audio".' },
+          {
+            error: 'Arquivo de áudio WAV obrigatório no campo "audio".',
+            stage: 'validation',
+          },
           { status: 400 }
         );
       }
 
       if (audioFile.size === 0) {
         return NextResponse.json(
-          { error: 'O arquivo de áudio enviado está vazio.' },
+          {
+            error: 'O arquivo de áudio enviado está vazio.',
+            stage: 'validation',
+          },
           { status: 400 }
         );
       }
 
       if (audioFile.size > MAX_AUDIO_UPLOAD_BYTES) {
         return NextResponse.json(
-          { error: 'O arquivo de áudio excede o limite máximo de 100 MB.' },
+          {
+            error: 'O arquivo de áudio excede o limite máximo de 100 MB.',
+            stage: 'validation',
+          },
           { status: 413 }
         );
       }
@@ -46,7 +83,10 @@ export async function POST(req: NextRequest) {
       const body = await req.json().catch(() => null);
       if (!body || typeof body !== 'object' || typeof body.audioBase64 !== 'string') {
         return NextResponse.json(
-          { error: 'Envie o áudio via multipart/form-data ("audio") ou JSON ("audioBase64").' },
+          {
+            error: 'Envie o áudio via multipart/form-data ("audio") ou JSON ("audioBase64").',
+            stage: 'request_parse',
+          },
           { status: 400 }
         );
       }
@@ -56,7 +96,10 @@ export async function POST(req: NextRequest) {
       wavBuffer = Buffer.from(body.audioBase64, 'base64');
       if (wavBuffer.length > MAX_AUDIO_UPLOAD_BYTES) {
         return NextResponse.json(
-          { error: 'O arquivo de áudio excede o limite máximo de 100 MB.' },
+          {
+            error: 'O arquivo de áudio excede o limite máximo de 100 MB.',
+            stage: 'validation',
+          },
           { status: 413 }
         );
       }
@@ -76,23 +119,31 @@ export async function POST(req: NextRequest) {
       srtSegments,
     });
   } catch (error) {
-    const message =
-      error instanceof Error
-        ? error.message
-        : 'Erro inesperado ao transcrever o áudio com a API da Groq.';
+    const normalized =
+      error instanceof GroqTranscriptionError
+        ? error
+        : normalizeGroqError(error, 'transcrição');
 
-    const lower = message.toLowerCase();
     const status =
-      lower.includes('não configurada')
-        ? 500
-        : lower.includes('inválid') || lower.includes('vazio')
-          ? 400
-          : lower.includes('excede') || lower.includes('413')
-            ? 413
-            : lower.includes('429')
-              ? 429
-              : 500;
+      normalized.statusCode >= 400 && normalized.statusCode <= 599
+        ? normalized.statusCode
+        : 500;
 
-    return NextResponse.json({ error: message }, { status });
+    console.error('[api/transcribe] Error:', {
+      stage: normalized.stage,
+      statusCode: status,
+      message: normalized.message,
+      details: normalized.details,
+    });
+
+    return NextResponse.json(
+      {
+        error: normalized.message,
+        stage: normalized.stage,
+        statusCode: status,
+        ...(normalized.details ? { details: normalized.details } : {}),
+      },
+      { status }
+    );
   }
 }

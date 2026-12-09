@@ -92,6 +92,46 @@ function formatWordTime(seconds: number): string {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
 }
 
+async function readApiError(res: Response, fallback: string): Promise<string> {
+  const rawText = await res.text().catch(() => '');
+  if (rawText) {
+    try {
+      const parsed = JSON.parse(rawText) as {
+        error?: unknown;
+        message?: unknown;
+        details?: unknown;
+        stage?: unknown;
+      };
+      const primary =
+        typeof parsed.error === 'string' && parsed.error.trim()
+          ? parsed.error.trim()
+          : typeof parsed.message === 'string' && parsed.message.trim()
+            ? parsed.message.trim()
+            : '';
+      const details =
+        typeof parsed.details === 'string' && parsed.details.trim()
+          ? parsed.details.trim()
+          : '';
+      if (primary) {
+        if (details && !primary.includes(details)) {
+          return `${primary} (${details})`;
+        }
+        return primary;
+      }
+    } catch {
+      const cleanText = rawText
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 280);
+      if (cleanText) {
+        return `${fallback} [HTTP ${res.status}]: ${cleanText}`;
+      }
+    }
+  }
+  return `${fallback} [HTTP ${res.status}]`;
+}
+
 const THEME_STORAGE_KEY = 'ai-audio-studio-theme';
 const THEME_EVENT = 'ai-audio-theme-change';
 
@@ -229,11 +269,17 @@ export default function AudioStudio() {
         body: formData,
       });
 
-      const data = await res.json().catch(() => null);
-      if (!res.ok || typeof data?.reviewedText !== 'string') {
-        throw new Error(
-          data?.error || 'Não foi possível transcrever e revisar o texto narrado.'
+      if (!res.ok) {
+        const msg = await readApiError(
+          res,
+          'Não foi possível transcrever e revisar o texto narrado.'
         );
+        throw new Error(msg);
+      }
+
+      const data = await res.json().catch(() => null);
+      if (typeof data?.reviewedText !== 'string') {
+        throw new Error('Resposta inválida ao revisar o texto narrado.');
       }
 
       setText(data.reviewedText);
@@ -342,11 +388,17 @@ export default function AudioStudio() {
       body: formData,
     });
 
-    const transcribeData = await transcribeRes.json().catch(() => null);
     if (!transcribeRes.ok) {
-      throw new Error(
-        transcribeData?.error || 'Falha ao transcrever o áudio com a API da Groq.'
+      const msg = await readApiError(
+        transcribeRes,
+        'Falha ao transcrever o áudio com a API da Groq.'
       );
+      throw new Error(msg);
+    }
+
+    const transcribeData = await transcribeRes.json().catch(() => null);
+    if (!transcribeData || typeof transcribeData !== 'object') {
+      throw new Error('Resposta inválida recebida do servidor de transcrição.');
     }
 
     setStep('creating_subtitles');
@@ -409,11 +461,17 @@ export default function AudioStudio() {
         }),
       });
 
-      const audioData = await audioRes.json().catch(() => null);
-      if (!audioRes.ok || !audioData?.audioBase64) {
-        throw new Error(
-          audioData?.error || 'Falha ao gerar o áudio com Google Gemini TTS.'
+      if (!audioRes.ok) {
+        const msg = await readApiError(
+          audioRes,
+          'Falha ao gerar o áudio com Google Gemini TTS.'
         );
+        throw new Error(msg);
+      }
+
+      const audioData = await audioRes.json().catch(() => null);
+      if (!audioData?.audioBase64) {
+        throw new Error('O servidor não retornou dados de áudio válidos.');
       }
 
       const wavBlob = base64ToBlob(audioData.audioBase64, 'audio/wav');
@@ -484,8 +542,8 @@ export default function AudioStudio() {
       });
 
       if (!exportRes.ok) {
-        const errData = await exportRes.json().catch(() => null);
-        throw new Error(errData?.error || 'Falha ao empacotar arquivo ZIP.');
+        const msg = await readApiError(exportRes, 'Falha ao empacotar arquivo ZIP.');
+        throw new Error(msg);
       }
 
       const disposition = exportRes.headers.get('Content-Disposition') || '';
@@ -717,12 +775,12 @@ export default function AudioStudio() {
           className="shrink-0 bg-red-50 dark:bg-red-950/50 border-b border-red-200 dark:border-red-900/70 px-4 sm:px-6 py-2.5"
         >
           <div className="max-w-[1440px] mx-auto flex items-center justify-between gap-3 text-xs sm:text-sm text-red-800 dark:text-red-200">
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex items-start gap-2 min-w-0">
               <AlertCircle
-                className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0"
+                className="w-4 h-4 mt-0.5 text-red-600 dark:text-red-400 shrink-0"
                 aria-hidden="true"
               />
-              <span className="truncate">{errorMessage}</span>
+              <span className="break-words whitespace-pre-wrap">{errorMessage}</span>
             </div>
             <button
               type="button"
@@ -1422,6 +1480,44 @@ export default function AudioStudio() {
                     </pre>
                   </div>
                 )
+              ) : step === 'error' && errorMessage ? (
+                <div className="flex-1 flex flex-col items-center justify-center px-4 py-6">
+                  <div className="w-full max-w-md rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50/70 dark:bg-red-950/30 p-4 sm:p-5 space-y-3 text-left">
+                    <div className="flex items-start gap-2.5">
+                      <AlertCircle
+                        className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5"
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0 space-y-1">
+                        <h3 className="text-sm font-semibold text-red-900 dark:text-red-200">
+                          {audioBlob
+                            ? 'Falha na transcrição com a Groq'
+                            : 'Erro no processamento'}
+                        </h3>
+                        <p className="text-xs sm:text-sm text-red-800 dark:text-red-300 break-words whitespace-pre-wrap leading-relaxed">
+                          {errorMessage}
+                        </p>
+                      </div>
+                    </div>
+
+                    {audioBlob && (
+                      <div className="pt-2 border-t border-red-200/70 dark:border-red-900/50 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs text-red-700 dark:text-red-300">
+                          O áudio WAV foi gerado e pode ser ouvido ou baixado acima.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleRetryTranscription}
+                          disabled={isProcessing}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-red-600 hover:bg-red-700 text-white transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Tentar transcrever novamente</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
               ) : (
                 <div className="flex-1 flex items-center justify-center text-center text-sm text-slate-500 dark:text-slate-400 px-4">
                   Gere um áudio para visualizar a transcrição palavra por palavra e baixar o pacote ZIP.
