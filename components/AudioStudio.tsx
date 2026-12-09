@@ -26,13 +26,22 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
+import JSZip from 'jszip';
 import AudioPlayer from './AudioPlayer';
+import { generateSrt } from '@/lib/subtitle-generator';
+import {
+  MAX_UPLOAD_CHUNK_BYTES,
+  sanitizeZipProjectTitle,
+  splitWavBlobForUpload,
+} from '@/lib/wav-client-chunker';
 import {
   GEMINI_TTS_VOICES,
   MAX_TEXT_LENGTH,
   NARRATION_STYLES,
   SUPPORTED_LANGUAGES,
   type TranscriptionResult,
+  type TranscriptionSegment,
+  type TranscriptionWord,
 } from '@/lib/tts-options';
 
 type PipelineStep =
@@ -183,6 +192,7 @@ export default function AudioStudio() {
   const [mobilePanel, setMobilePanel] = useState<MobilePanelView>('input');
 
   const [step, setStep] = useState<PipelineStep>('idle');
+  const [transcribeProgress, setTranscribeProgress] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
@@ -260,6 +270,12 @@ export default function AudioStudio() {
     setErrorMessage(null);
 
     try {
+      if (recordedBlob.size > 3.5 * 1024 * 1024) {
+        throw new Error(
+          'A gravação de microfone excede o limite de 3,5 MB para envio. Grave trechos mais curtos.'
+        );
+      }
+
       const formData = new FormData();
       formData.append('audio', recordedBlob, 'dictation.webm');
       formData.append('language', targetLanguage);
@@ -377,46 +393,142 @@ export default function AudioStudio() {
 
   const runTranscription = async (wavBlob: Blob, targetLanguage: string) => {
     setStep('transcribing');
+    setTranscribeProgress(null);
     setErrorMessage(null);
 
-    const formData = new FormData();
-    formData.append('audio', wavBlob, 'audio.wav');
-    formData.append('language', targetLanguage);
+    const chunks = await splitWavBlobForUpload(wavBlob, MAX_UPLOAD_CHUNK_BYTES);
 
-    const transcribeRes = await fetch('/api/transcribe', {
-      method: 'POST',
-      body: formData,
-    });
+    if (chunks.length <= 1) {
+      const formData = new FormData();
+      formData.append('audio', chunks[0]?.blob ?? wavBlob, 'audio.wav');
+      formData.append('language', targetLanguage);
 
-    if (!transcribeRes.ok) {
-      const msg = await readApiError(
-        transcribeRes,
-        'Falha ao transcrever o áudio com a API da Groq.'
-      );
-      throw new Error(msg);
+      const transcribeRes = await fetch('/api/transcribe', {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!transcribeRes.ok) {
+        const msg = await readApiError(
+          transcribeRes,
+          'Falha ao transcrever o áudio com a API da Groq.'
+        );
+        throw new Error(msg);
+      }
+
+      const transcribeData = await transcribeRes.json().catch(() => null);
+      if (!transcribeData || typeof transcribeData !== 'object') {
+        throw new Error('Resposta inválida recebida do servidor de transcrição.');
+      }
+
+      setStep('creating_subtitles');
+      setTranscribeProgress(null);
+
+      const result: TranscriptionResult = {
+        text: transcribeData.text || '',
+        language: transcribeData.language || targetLanguage,
+        duration: Number(transcribeData.duration || 0),
+        segments: Array.isArray(transcribeData.segments) ? transcribeData.segments : [],
+        words: Array.isArray(transcribeData.words) ? transcribeData.words : [],
+      };
+
+      const generatedWordSrt: string =
+        typeof transcribeData.srt === 'string' ? transcribeData.srt : '';
+      const generatedSegmentSrt: string =
+        typeof transcribeData.srtSegments === 'string'
+          ? transcribeData.srtSegments
+          : generatedWordSrt;
+
+      setTranscription(result);
+      setSrtWordContent(generatedWordSrt);
+      setSrtSegmentContent(generatedSegmentSrt);
+      setStep('ready');
+      return;
     }
 
-    const transcribeData = await transcribeRes.json().catch(() => null);
-    if (!transcribeData || typeof transcribeData !== 'object') {
-      throw new Error('Resposta inválida recebida do servidor de transcrição.');
+    const combinedTextParts: string[] = [];
+    const combinedSegments: TranscriptionSegment[] = [];
+    const combinedWords: TranscriptionWord[] = [];
+    let totalDuration = 0;
+    let detectedLanguage = targetLanguage;
+
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      setTranscribeProgress(`parte ${i + 1}/${chunks.length}`);
+
+      const formData = new FormData();
+      formData.append('audio', chunk.blob, `audio_part_${i + 1}.wav`);
+      formData.append('language', targetLanguage);
+
+      const transcribeRes = await fetch('/api/transcribe', {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!transcribeRes.ok) {
+        const msg = await readApiError(
+          transcribeRes,
+          `Falha ao transcrever o áudio com a API da Groq (parte ${i + 1}/${chunks.length}).`
+        );
+        setTranscribeProgress(null);
+        throw new Error(msg);
+      }
+
+      const partData = await transcribeRes.json().catch(() => null);
+      if (!partData || typeof partData !== 'object') {
+        setTranscribeProgress(null);
+        throw new Error(
+          `Resposta inválida recebida do servidor de transcrição (parte ${i + 1}/${chunks.length}).`
+        );
+      }
+
+      if (typeof partData.language === 'string' && partData.language) {
+        detectedLanguage = partData.language;
+      }
+      if (typeof partData.text === 'string' && partData.text.trim()) {
+        combinedTextParts.push(partData.text.trim());
+      }
+
+      const offset = chunk.offsetSeconds;
+      const partSegments = Array.isArray(partData.segments) ? partData.segments : [];
+      for (const seg of partSegments) {
+        const cleaned = typeof seg?.text === 'string' ? seg.text.trim() : '';
+        if (!cleaned) continue;
+        combinedSegments.push({
+          id: combinedSegments.length + 1,
+          start: Number((Number(seg.start || 0) + offset).toFixed(3)),
+          end: Number((Number(seg.end || 0) + offset).toFixed(3)),
+          text: cleaned,
+        });
+      }
+
+      const partWords = Array.isArray(partData.words) ? partData.words : [];
+      for (const w of partWords) {
+        const wordText = typeof w?.word === 'string' ? w.word.trim() : '';
+        if (!wordText) continue;
+        combinedWords.push({
+          word: wordText,
+          start: Number((Number(w.start || 0) + offset).toFixed(3)),
+          end: Number((Number(w.end || 0) + offset).toFixed(3)),
+        });
+      }
+
+      totalDuration += Number(partData.duration || chunk.durationSeconds || 0);
     }
 
     setStep('creating_subtitles');
+    setTranscribeProgress(null);
 
     const result: TranscriptionResult = {
-      text: transcribeData.text || '',
-      language: transcribeData.language || targetLanguage,
-      duration: Number(transcribeData.duration || 0),
-      segments: Array.isArray(transcribeData.segments) ? transcribeData.segments : [],
-      words: Array.isArray(transcribeData.words) ? transcribeData.words : [],
+      text: combinedTextParts.join(' ').trim(),
+      language: detectedLanguage,
+      duration: Number(totalDuration.toFixed(2)),
+      segments: combinedSegments,
+      words: combinedWords,
     };
 
-    const generatedWordSrt: string =
-      typeof transcribeData.srt === 'string' ? transcribeData.srt : '';
-    const generatedSegmentSrt: string =
-      typeof transcribeData.srtSegments === 'string'
-        ? transcribeData.srtSegments
-        : generatedWordSrt;
+    const generatedWordSrt = generateSrt(combinedSegments, combinedWords, 'word');
+    const generatedSegmentSrt = generateSrt(combinedSegments, combinedWords, 'segment');
 
     setTranscription(result);
     setSrtWordContent(generatedWordSrt);
@@ -525,33 +637,67 @@ export default function AudioStudio() {
     triggerBlobDownload(srtBlob, 'legendas.srt');
   };
 
+  const createZipInBrowser = async (): Promise<{ blob: Blob; filename: string }> => {
+    if (!audioBlob || !srtContent) {
+      throw new Error('Áudio ou legendas ausentes para empacotamento.');
+    }
+    const folderName = sanitizeZipProjectTitle(projectTitle || 'Meu_Projeto');
+    const filename = `${folderName}.zip`;
+
+    const zip = new JSZip();
+    const folder = zip.folder(folderName);
+    if (!folder) {
+      throw new Error('Não foi possível criar a pasta do projeto ZIP.');
+    }
+
+    const audioBytes = await audioBlob.arrayBuffer();
+    folder.file('audio.wav', audioBytes, { binary: true });
+    folder.file('legendas.srt', new TextEncoder().encode(srtContent), { binary: true });
+
+    const blob = await zip.generateAsync({
+      type: 'blob',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 6 },
+    });
+
+    return { blob, filename };
+  };
+
   const handleDownloadZip = async () => {
     if (!audioBlob || !srtContent || isExportingZip) return;
     setIsExportingZip(true);
     setErrorMessage(null);
 
     try {
-      const formData = new FormData();
-      formData.append('audio', audioBlob, 'audio.wav');
-      formData.append('srt', srtContent);
-      formData.append('title', projectTitle);
+      if (audioBlob.size <= MAX_UPLOAD_CHUNK_BYTES) {
+        const formData = new FormData();
+        formData.append('audio', audioBlob, 'audio.wav');
+        formData.append('srt', srtContent);
+        formData.append('title', projectTitle);
 
-      const exportRes = await fetch('/api/export', {
-        method: 'POST',
-        body: formData,
-      });
+        const exportRes = await fetch('/api/export', {
+          method: 'POST',
+          body: formData,
+        });
 
-      if (!exportRes.ok) {
-        const msg = await readApiError(exportRes, 'Falha ao empacotar arquivo ZIP.');
-        throw new Error(msg);
+        if (exportRes.ok) {
+          const disposition = exportRes.headers.get('Content-Disposition') || '';
+          const match = disposition.match(/filename="([^"]+)"/);
+          const zipFilename = match?.[1] || `${projectTitle || 'Meu_Projeto'}.zip`;
+
+          const zipBlob = await exportRes.blob();
+          triggerBlobDownload(zipBlob, zipFilename);
+          return;
+        }
+
+        if (exportRes.status !== 413) {
+          const msg = await readApiError(exportRes, 'Falha ao empacotar arquivo ZIP.');
+          throw new Error(msg);
+        }
       }
 
-      const disposition = exportRes.headers.get('Content-Disposition') || '';
-      const match = disposition.match(/filename="([^"]+)"/);
-      const zipFilename = match?.[1] || `${projectTitle || 'Meu_Projeto'}.zip`;
-
-      const zipBlob = await exportRes.blob();
-      triggerBlobDownload(zipBlob, zipFilename);
+      const { blob, filename } = await createZipInBrowser();
+      triggerBlobDownload(blob, filename);
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Erro ao descarregar arquivo ZIP.';
@@ -588,7 +734,9 @@ export default function AudioStudio() {
         };
       case 'transcribing':
         return {
-          label: 'Transcrevendo com Groq...',
+          label: transcribeProgress
+            ? `Transcrevendo com Groq (${transcribeProgress})...`
+            : 'Transcrevendo com Groq...',
           tone: 'text-indigo-700 dark:text-indigo-400',
           icon: (
             <Loader2
